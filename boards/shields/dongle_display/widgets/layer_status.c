@@ -19,6 +19,12 @@ LOG_MODULE_DECLARE(zmk, CONFIG_ZMK_LOG_LEVEL);
 #define TERGO_FW_VERSION "Confg"
 #endif
 
+#if IS_ENABLED(CONFIG_SHIELD_SOFLE_DONGLE_SH1106)
+#define TERGO_DISPLAY_VERSION "DispV1"
+#elif IS_ENABLED(CONFIG_SHIELD_SOFLE_DONGLE_SSD1306)
+#define TERGO_DISPLAY_VERSION "DispV2"
+#endif
+
 #define TERGO_ADJUST_LAYER_ID 4
 
 static sys_slist_t widgets = SYS_SLIST_STATIC_INIT(&widgets);
@@ -31,7 +37,11 @@ struct layer_status_state {
 
 static void set_layer_symbol(lv_obj_t *label, struct layer_status_state state) {
     if (state.id == TERGO_ADJUST_LAYER_ID) {
+#ifdef TERGO_DISPLAY_VERSION
+        lv_label_set_text(label, TERGO_FW_VERSION "\n" TERGO_DISPLAY_VERSION);
+#else
         lv_label_set_text(label, TERGO_FW_VERSION);
+#endif
     } else if (state.label == NULL) {
         char text[7] = {};
 
@@ -69,6 +79,8 @@ ZMK_SUBSCRIPTION(widget_layer_status, zmk_layer_state_changed);
 
 int zmk_widget_layer_status_init(struct zmk_widget_layer_status *widget, lv_obj_t *parent) {
     widget->obj = lv_label_create(parent);
+    lv_obj_set_style_text_align(widget->obj, LV_TEXT_ALIGN_RIGHT, 0);
+    lv_obj_set_style_text_line_space(widget->obj, 3, 0);
 
     sys_slist_append(&widgets, &widget->node);
 

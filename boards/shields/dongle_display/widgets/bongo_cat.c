@@ -14,9 +14,12 @@ LOG_MODULE_DECLARE(zmk, CONFIG_ZMK_LOG_LEVEL);
 
 #include <zmk/display.h>
 #include <zmk/event_manager.h>
+#include <zmk/events/layer_state_changed.h>
 #include <zmk/events/wpm_state_changed.h>
+#include <zmk/keymap.h>
 #include <zmk/wpm.h>
 
+#define TERGO_ADJUST_LAYER_ID 4
 #define SRC(array) (const void **)array, sizeof(array) / sizeof(lv_img_dsc_t *)
 
 static sys_slist_t widgets = SYS_SLIST_STATIC_INIT(&widgets);
@@ -71,6 +74,10 @@ const lv_img_dsc_t *fast_imgs[] = {
 
 struct bongo_cat_wpm_status_state {
     uint8_t wpm;
+};
+
+struct bongo_cat_layer_state {
+    bool hidden;
 };
 
 enum anim_state {
@@ -132,6 +139,31 @@ ZMK_DISPLAY_WIDGET_LISTENER(widget_bongo_cat, struct bongo_cat_wpm_status_state,
 
 ZMK_SUBSCRIPTION(widget_bongo_cat, zmk_wpm_state_changed);
 
+static void bongo_cat_layer_update_cb(struct bongo_cat_layer_state state) {
+    struct zmk_widget_bongo_cat *widget;
+    SYS_SLIST_FOR_EACH_CONTAINER(&widgets, widget, node) {
+        if (state.hidden) {
+            lv_obj_add_flag(widget->obj, LV_OBJ_FLAG_HIDDEN);
+        } else {
+            lv_obj_clear_flag(widget->obj, LV_OBJ_FLAG_HIDDEN);
+        }
+    }
+}
+
+static struct bongo_cat_layer_state bongo_cat_layer_get_state(const zmk_event_t *eh) {
+    ARG_UNUSED(eh);
+    zmk_keymap_layer_index_t idx = zmk_keymap_highest_layer_active();
+    zmk_keymap_layer_id_t id = zmk_keymap_layer_index_to_id(idx);
+    return (struct bongo_cat_layer_state){
+        .hidden = (id == TERGO_ADJUST_LAYER_ID),
+    };
+}
+
+ZMK_DISPLAY_WIDGET_LISTENER(widget_bongo_cat_layer, struct bongo_cat_layer_state,
+                            bongo_cat_layer_update_cb, bongo_cat_layer_get_state)
+
+ZMK_SUBSCRIPTION(widget_bongo_cat_layer, zmk_layer_state_changed);
+
 int zmk_widget_bongo_cat_init(struct zmk_widget_bongo_cat *widget, lv_obj_t *parent) {
     widget->obj = lv_animimg_create(parent);
     lv_obj_center(widget->obj);
@@ -139,6 +171,7 @@ int zmk_widget_bongo_cat_init(struct zmk_widget_bongo_cat *widget, lv_obj_t *par
     sys_slist_append(&widgets, &widget->node);
 
     widget_bongo_cat_init();
+    widget_bongo_cat_layer_init();
 
     return 0;
 }
