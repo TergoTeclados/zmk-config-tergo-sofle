@@ -6,6 +6,10 @@
 
 #include <zephyr/kernel.h>
 #include <zephyr/bluetooth/services/bas.h>
+#include <zephyr/sys/atomic.h>
+#if IS_ENABLED(CONFIG_SETTINGS)
+#include <zephyr/settings/settings.h>
+#endif
 
 #include <zephyr/logging/log.h>
 LOG_MODULE_DECLARE(zmk, CONFIG_ZMK_LOG_LEVEL);
@@ -18,6 +22,7 @@ LOG_MODULE_DECLARE(zmk, CONFIG_ZMK_LOG_LEVEL);
 #include <zmk/event_manager.h>
 #include <zmk/events/battery_state_changed.h>
 #include <zmk/events/layer_state_changed.h>
+#include <zmk/events/position_state_changed.h>
 #include <zmk/events/usb_conn_state_changed.h>
 #include <zmk/keymap.h>
 #include <zmk/usb.h>
@@ -87,6 +92,26 @@ static const struct lipo_curve_point lipo_curve[] = {
 static lv_color_t battery_image_buffer[BATTERY_SLOT_COUNT][BATT_W * BATT_H];
 static struct cached_battery_slot cached_slots[BATTERY_SLOT_COUNT];
 static bool show_approx_pct = false;
+static atomic_t peripherals_swapped = ATOMIC_INIT(0);
+
+static bool is_peripherals_swapped(void) { return atomic_get(&peripherals_swapped) != 0; }
+
+static uint8_t map_slot_index(uint8_t idx) {
+#if ZMK_SPLIT_BLE_PERIPHERAL_COUNT == 2
+#if IS_ENABLED(CONFIG_ZMK_DONGLE_DISPLAY_DONGLE_BATTERY)
+    if (idx == 0) {
+        return 0;
+    }
+    uint8_t periph_idx = idx - 1;
+#else
+    uint8_t periph_idx = idx;
+#endif
+    if (periph_idx < 2 && is_peripherals_swapped()) {
+        return (1 - periph_idx) + SOURCE_OFFSET;
+    }
+#endif
+    return idx;
+}
 
 static uint8_t remap_zmk_linear_pct_to_lipo(uint8_t raw_pct) {
     if (raw_pct == 0) {
@@ -188,33 +213,34 @@ static void draw_horizontal_battery(lv_obj_t *canvas, int8_t bars, bool usb_pres
     }
 }
 
-static const char *slot_prefix(uint8_t source) {
+static const char *slot_prefix(uint8_t row) {
 #if IS_ENABLED(CONFIG_ZMK_DONGLE_DISPLAY_DONGLE_BATTERY)
-    if (source == 0) {
+    if (row == 0) {
         return "D";
     }
-    uint8_t peripheral_idx = source - 1;
+    uint8_t side = row - 1;
 #else
-    uint8_t peripheral_idx = source;
+    uint8_t side = row;
 #endif
-    if (peripheral_idx == 0) {
+    if (side == 0) {
         return "L";
     }
-    if (peripheral_idx == 1) {
+    if (side == 1) {
         return "R";
     }
     return "?";
 }
 
-static void render_battery_slot(lv_obj_t *widget, uint8_t source) {
-    if (source >= BATTERY_SLOT_COUNT) {
+static void render_battery_slot(lv_obj_t *widget, uint8_t row) {
+    if (row >= BATTERY_SLOT_COUNT) {
         return;
     }
 
+    uint8_t source = map_slot_index(row);
     const struct cached_battery_slot *slot = &cached_slots[source];
-    lv_obj_t *symbol = lv_obj_get_child(widget, source * 3);
-    lv_obj_t *side_label = lv_obj_get_child(widget, source * 3 + 1);
-    lv_obj_t *pct_label = lv_obj_get_child(widget, source * 3 + 2);
+    lv_obj_t *symbol = lv_obj_get_child(widget, row * 3);
+    lv_obj_t *side_label = lv_obj_get_child(widget, row * 3 + 1);
+    lv_obj_t *pct_label = lv_obj_get_child(widget, row * 3 + 2);
 
     bool visible = (slot->raw_level > 0 || slot->usb_present);
     if (!visible) {
@@ -227,17 +253,16 @@ static void render_battery_slot(lv_obj_t *widget, uint8_t source) {
     if (show_approx_pct) {
         lv_obj_add_flag(symbol, LV_OBJ_FLAG_HIDDEN);
         lv_obj_add_flag(side_label, LV_OBJ_FLAG_HIDDEN);
-        lv_label_set_text_fmt(pct_label, "%s ~%u%%", slot_prefix(source), slot->calibrated_level);
-        lv_obj_align(pct_label, LV_ALIGN_TOP_RIGHT, -BATT_RIGHT_MARGIN,
-                     source * BATT_ROW_STEP + 1);
+        lv_label_set_text_fmt(pct_label, "%s ~%u%%", slot_prefix(row), slot->calibrated_level);
+        lv_obj_align(pct_label, LV_ALIGN_TOP_RIGHT, -BATT_RIGHT_MARGIN, row * BATT_ROW_STEP + 1);
         lv_obj_clear_flag(pct_label, LV_OBJ_FLAG_HIDDEN);
     } else {
         lv_obj_add_flag(pct_label, LV_OBJ_FLAG_HIDDEN);
         draw_horizontal_battery(symbol, slot->bars, slot->usb_present);
-        lv_label_set_text(side_label, slot_prefix(source));
-        lv_obj_align(symbol, LV_ALIGN_TOP_RIGHT, -BATT_RIGHT_MARGIN, source * BATT_ROW_STEP);
+        lv_label_set_text(side_label, slot_prefix(row));
+        lv_obj_align(symbol, LV_ALIGN_TOP_RIGHT, -BATT_RIGHT_MARGIN, row * BATT_ROW_STEP);
         lv_obj_align(side_label, LV_ALIGN_TOP_RIGHT, -(BATT_W + BATT_RIGHT_MARGIN + 3),
-                     source * BATT_ROW_STEP + 1);
+                     row * BATT_ROW_STEP + 1);
         lv_obj_clear_flag(symbol, LV_OBJ_FLAG_HIDDEN);
         lv_obj_clear_flag(side_label, LV_OBJ_FLAG_HIDDEN);
     }
@@ -260,12 +285,14 @@ static void battery_status_update_cb(struct battery_state state) {
         slot->bars = compute_battery_bars(slot->calibrated_level, slot->bars);
     }
 
-    LOG_DBG("source: %d, raw: %d%%, lipo: %d%%, bars: %d, usb: %d", state.source, slot->raw_level,
-            slot->calibrated_level, slot->bars, slot->usb_present);
+    uint8_t row = map_slot_index(state.source);
+
+    LOG_DBG("source: %d, row: %d, raw: %d%%, lipo: %d%%, bars: %d, usb: %d", state.source, row,
+            slot->raw_level, slot->calibrated_level, slot->bars, slot->usb_present);
 
     struct zmk_widget_dongle_battery_status *widget;
     SYS_SLIST_FOR_EACH_CONTAINER(&widgets, widget, node) {
-        render_battery_slot(widget->obj, state.source);
+        render_battery_slot(widget->obj, row);
     }
 }
 
@@ -326,6 +353,111 @@ ZMK_SUBSCRIPTION(widget_dongle_battery_status, zmk_peripheral_battery_state_chan
 ZMK_DISPLAY_WIDGET_LISTENER(widget_dongle_battery_layer, struct battery_layer_state,
                             battery_layer_update_cb, battery_layer_get_state)
 ZMK_SUBSCRIPTION(widget_dongle_battery_layer, zmk_layer_state_changed);
+
+#if ZMK_SPLIT_BLE_PERIPHERAL_COUNT == 2
+static int sofle_position_to_side(uint32_t position) {
+    /*
+     * Mapeamento das 60 posicoes fisicas do Tergo Sofle (sofle_dongle.overlay):
+     *   Linha 0:  0..5  = L |  6..11 = R
+     *   Linha 1: 12..17 = L | 18..23 = R
+     *   Linha 2: 24..29 = L | 30..35 = R
+     *   Linha 3: 36..42 = L | 43..49 = R (42/43 = cliques dos knobs L/R)
+     *   Linha 4: 50..54 = L | 55..59 = R (polegares)
+     *   60..63 sao posicoes virtuais de giro dos knobs (ignoradas).
+     */
+    if (position < 36) {
+        return ((position % 12) < 6) ? 0 : 1;
+    }
+    if (position < 50) {
+        return (position <= 42) ? 0 : 1;
+    }
+    if (position < 60) {
+        return (position <= 54) ? 0 : 1;
+    }
+    return -1;
+}
+
+static void battery_side_refresh_work_cb(struct k_work *work) {
+    ARG_UNUSED(work);
+
+    struct zmk_widget_dongle_battery_status *widget;
+    SYS_SLIST_FOR_EACH_CONTAINER(&widgets, widget, node) {
+        for (uint8_t row = 0; row < BATTERY_SLOT_COUNT; row++) {
+            render_battery_slot(widget->obj, row);
+        }
+    }
+}
+
+K_WORK_DEFINE(battery_side_refresh_work, battery_side_refresh_work_cb);
+
+#if IS_ENABLED(CONFIG_SETTINGS)
+static void battery_side_save_work_cb(struct k_work *work) {
+    ARG_UNUSED(work);
+    uint8_t val = is_peripherals_swapped() ? 1 : 0;
+    int err = settings_save_one("tergo/batt_swapped", &val, sizeof(val));
+    if (err < 0) {
+        LOG_WRN("Failed to save battery side swap state (%d)", err);
+    }
+}
+
+K_WORK_DELAYABLE_DEFINE(battery_side_save_work, battery_side_save_work_cb);
+
+static int battery_side_settings_set(const char *name, size_t len, settings_read_cb read_cb,
+                                     void *cb_arg) {
+    const char *next;
+    if (settings_name_steq(name, "batt_swapped", &next) && !next) {
+        if (len != sizeof(uint8_t)) {
+            return -EINVAL;
+        }
+        uint8_t val = 0;
+        int err = read_cb(cb_arg, &val, sizeof(val));
+        if (err <= 0) {
+            return err;
+        }
+        atomic_set(&peripherals_swapped, val ? 1 : 0);
+        if (zmk_display_is_initialized()) {
+            k_work_submit_to_queue(zmk_display_work_q(), &battery_side_refresh_work);
+        }
+    }
+    return 0;
+}
+
+SETTINGS_STATIC_HANDLER_DEFINE(tergo_battery_side, "tergo", NULL, battery_side_settings_set, NULL,
+                               NULL);
+#endif /* IS_ENABLED(CONFIG_SETTINGS) */
+
+static int battery_side_detect_cb(const zmk_event_t *eh) {
+    const struct zmk_position_state_changed *ev = as_zmk_position_state_changed(eh);
+    if (ev == NULL || ev->source >= ZMK_SPLIT_BLE_PERIPHERAL_COUNT) {
+        return ZMK_EV_EVENT_BUBBLE;
+    }
+
+    int side = sofle_position_to_side(ev->position);
+    if (side < 0) {
+        return ZMK_EV_EVENT_BUBBLE;
+    }
+
+    atomic_val_t should_swap = (ev->source != (uint8_t)side) ? 1 : 0;
+    if (atomic_get(&peripherals_swapped) == should_swap) {
+        return ZMK_EV_EVENT_BUBBLE;
+    }
+
+    atomic_set(&peripherals_swapped, should_swap);
+    LOG_INF("Detected peripheral slot mapping: slot 0 = %s, slot 1 = %s",
+            should_swap ? "R" : "L", should_swap ? "L" : "R");
+#if IS_ENABLED(CONFIG_SETTINGS)
+    k_work_reschedule(&battery_side_save_work, K_MSEC(500));
+#endif
+    if (zmk_display_is_initialized()) {
+        k_work_submit_to_queue(zmk_display_work_q(), &battery_side_refresh_work);
+    }
+
+    return ZMK_EV_EVENT_BUBBLE;
+}
+
+ZMK_LISTENER(widget_dongle_battery_side_detect, battery_side_detect_cb);
+ZMK_SUBSCRIPTION(widget_dongle_battery_side_detect, zmk_position_state_changed);
+#endif /* ZMK_SPLIT_BLE_PERIPHERAL_COUNT == 2 */
 
 #if IS_ENABLED(CONFIG_ZMK_DONGLE_DISPLAY_DONGLE_BATTERY)
 #if !IS_ENABLED(CONFIG_ZMK_SPLIT) || IS_ENABLED(CONFIG_ZMK_SPLIT_ROLE_CENTRAL)
